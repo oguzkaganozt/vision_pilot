@@ -106,6 +106,11 @@ add_subdirectory(modules/models)
 
 add_subdirectory(modules/safety_guardian/fusion)   # tracking is embedded inside fusion
 add_subdirectory(modules/safety_guardian/planning)
+add_subdirectory(modules/safety_guardian/trajectory)
+
+if(ENABLE_ROS2_INTERFACE)
+    add_subdirectory(modules/middleware_interfaces/ros2_interface/trajectory_ros2_interface)
+endif()
 
 add_subdirectory(modules/sensing/vehicle_interface)
 add_subdirectory(modules/sensing/camera_interface)

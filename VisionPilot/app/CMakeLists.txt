@@ -28,7 +28,7 @@ if (ENABLE_ROS2_INTERFACE)
     find_package(std_msgs REQUIRED)
 
     target_link_libraries(VisionPilot PUBLIC rclcpp::rclcpp)
-    target_link_libraries(VisionPilot PRIVATE camera_ros2_interface vehicle_ros2_interface)
+    target_link_libraries(VisionPilot PRIVATE camera_ros2_interface vehicle_ros2_interface trajectory_ros2_interface)
 endif ()
 
 target_link_libraries(VisionPilot
@@ -40,6 +40,7 @@ target_link_libraries(VisionPilot
     models           # AutoDrive, AutoSteer, AutoSpeed
     fusion           # LongitudinalFusion, LateralFusion
     planning         # Planner
+    trajectory       # TrajectoryGenerator (planning.output = trajectory)
     vehicle_interface
     camera_interface
     image_preprocessing

@@ -4,6 +4,7 @@
 #include <string>
 #include <thread>
 #include <cstdlib>
+#include <optional>
 
 #include <config/config.hpp>
 #include <common/utils.hpp>
@@ -21,6 +22,8 @@
 #include <models/inference.hpp>
 #include <planning/config.hpp>
 #include <planning/planning.hpp>
+#include <planning/longitudinal_planning.hpp>
+#include <trajectory/trajectory_generator.hpp>
 #include <visualization/debug_display.hpp>
 
 #include <camera_interface/config.hpp>
@@ -32,6 +35,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <camera_ros2_interface/camera_ros2_interface.hpp>
 #include <vehicle_ros2_interface/vehicle_ros2_interface.hpp>
+#include <trajectory_ros2_interface/trajectory_ros2_interface.hpp>
 #endif
 
 #if BUILD_TESTING
@@ -43,6 +47,27 @@ namespace ve = visionpilot::engine;
 namespace vm = visionpilot::models;
 namespace vf = visionpilot::fusion;
 namespace vc = visionpilot::config;
+
+namespace
+{
+    // The trajectory generator's acceleration law: Vision Pilot's own
+    // rule-based longitudinal planner (IDM with a curvature speed limit).
+    class LongitudinalModel final : public trajectory::AccelerationModel
+    {
+    public:
+        explicit LongitudinalModel(double speed_limit)
+            : planner_(planning::LongitudinalPlanner::Config{speed_limit}) {}
+
+        double acceleration(double kappa, double ego_v, bool has_cipo, double cipo_v,
+                            double cipo_distance) override
+        {
+            return planner_.compute_acceleration(kappa, ego_v, has_cipo, cipo_v, cipo_distance);
+        }
+
+    private:
+        planning::LongitudinalPlanner planner_;
+    };
+} // namespace
 
 #if ENABLE_ROS2_INTERFACE
 int main(int argc, char** argv)
@@ -126,6 +151,33 @@ int main()
         ve::OnnxEngine engine(engine_cfg);
         vm::InferencePipeline pipeline(engine, models_cfg, fusion_cfg);
         planning::Planner planner(planning_cfg.speed_limit, planning_cfg.L);
+
+        // planning.output = trajectory: publish the planned trajectory in place
+        // of the steering and throttle commands.
+        const bool trajectory_output = (planning_cfg.output == planning::Config::Output::Trajectory);
+        trajectory::TrajectoryGenerator::Config trajectory_cfg;
+        trajectory_cfg.max_speed_mps = planning_cfg.speed_limit;
+        trajectory_cfg.origin_to_base_link_x_m = planning_cfg.origin_to_base_link_x_m;
+        const trajectory::TrajectoryGenerator trajectory_generator(trajectory_cfg);
+        LongitudinalModel longitudinal_model(planning_cfg.speed_limit);
+#if ENABLE_ROS2_INTERFACE
+        std::unique_ptr<trajectory_interface::TrajectoryRos2Interface> trajectory_publisher;
+        if (trajectory_output)
+        {
+            trajectory_interface::TrajectoryRos2Interface::Config publisher_cfg;
+            publisher_cfg.topic = planning_cfg.trajectory_topic;
+            publisher_cfg.map_frame = planning_cfg.trajectory_map_frame;
+            publisher_cfg.kinematic_state_topic = planning_cfg.trajectory_kinematic_state_topic;
+            trajectory_publisher = std::make_unique<trajectory_interface::TrajectoryRos2Interface>( // misra-21-6-1-startup-alloc
+                publisher_cfg);
+        }
+#else
+        if (trajectory_output)
+        {
+            logging::error("planning.output = trajectory needs the ROS 2 interface (a colcon build)");
+            return 1;
+        }
+#endif
         if (logging_cfg.rrd_on) logging::Rerun::init(logging_cfg.rrd_log);
 
         // ── Initialize camera interface ───────────────────────────────────────────
@@ -168,7 +220,19 @@ int main()
 
             if (const auto r = pipeline.process(warped, resized); r.has_value())
             {
-                const double ego_v = vehicle_interface->read();
+                double ego_v = vehicle_interface->read();
+#if ENABLE_ROS2_INTERFACE
+                // In trajectory mode the ego speed comes with the ego pose, from
+                // the kinematic state, so no separate speed topic is needed.
+                if (trajectory_publisher)
+                {
+                    const std::optional<double> speed = trajectory_publisher->ego_speed();
+                    if (speed.has_value())
+                    {
+                        ego_v = *speed;
+                    }
+                }
+#endif
                 const double cte = static_cast<double>(r->lateral.cte_m);
                 const double epsi = static_cast<double>(r->lateral.yaw_rad);
                 const double kappa = static_cast<double>(r->lateral.curvature);
@@ -201,7 +265,32 @@ int main()
                     cipo_dist,
                     r->cipo.velocity_ms);
 
-                vehicle_interface->write(plan.steering.empty() ? 0.0 : plan.steering[1], plan.acceleration);
+                if (trajectory_output)
+                {
+                    // The tracked ego path at the ego, and the closest in-path object.
+                    trajectory::PathState path;
+                    path.valid = r->lateral.valid;
+                    path.offset_m = cte;
+                    path.heading_rad = epsi;
+                    path.curvature = kappa;
+                    trajectory::LeadState lead;
+                    lead.present = has_cipo;
+                    lead.gap_m = cipo_dist;
+                    lead.relative_v_mps = has_cipo ? static_cast<double>(r->cipo.velocity_ms) : 0.0;
+                    const trajectory::Trajectory planned =
+                        trajectory_generator.generate(path, ego_v, lead, longitudinal_model);
+                    if (!planned.valid)
+                    {
+                        logging::warn("trajectory: no valid ego path; nothing published");
+                    }
+#if ENABLE_ROS2_INTERFACE
+                    trajectory_publisher->publish(planned);
+#endif
+                }
+                else
+                {
+                    vehicle_interface->write(plan.steering.empty() ? 0.0 : plan.steering[1], plan.acceleration);
+                }
 
                 cv::Mat viz; // output visualization image (empty when viz is off)
                 if (visualization_cfg.visualization_on)
