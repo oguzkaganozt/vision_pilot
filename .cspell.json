@@ -35,6 +35,8 @@
     "egolanes",
     "fetchcontent",
     "gchar",
+    "gmock",
+    "googletest",
     "gpointer",
     "grayscale",
     "gstreamer",
